@@ -1,0 +1,152 @@
+name: Build Adam v2.3 image
+
+on:
+  workflow_dispatch:
+    inputs:
+      odbeta_run_id:
+        description: "OpenDingux/buildroot Actions run id. Empty means latest successful opendingux run."
+        required: false
+        default: ""
+      adam_version:
+        description: "Adam version string written to the image."
+        required: false
+        default: "2.3"
+      retroarch_date:
+        description: "RetroArch nightly date from libretro mips32-odbeta."
+        required: false
+        default: "2026-04-15"
+      image_size_mib:
+        description: "Raw image size in MiB. 7600 fits common 8 GB cards with margin."
+        required: false
+        default: "7600"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout source with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            squashfs-tools dosfstools e2fsprogs xz-utils util-linux \
+            wget unzip bc fdisk p7zip-full curl jq
+
+      - name: Verify loop device support
+        run: |
+          sudo modprobe loop || true
+          ls -l /dev/loop-control
+          sudo losetup -f
+
+      - name: Resolve latest OpenDingux artifact id
+        id: odbeta
+        env:
+          GH_TOKEN: ${{ secrets.OPENDINGUX_PAT || github.token }}
+        run: |
+          set -euo pipefail
+          RUN_ID="${{ github.event.inputs.odbeta_run_id }}"
+          if [ -z "$RUN_ID" ]; then
+            RUN_ID="$(gh api "/repos/OpenDingux/buildroot/actions/runs?branch=opendingux&status=success&per_page=1" \
+              | jq -r '.workflow_runs[0].id')"
+          fi
+          ART_ID="$(gh api "/repos/OpenDingux/buildroot/actions/runs/${RUN_ID}/artifacts" \
+            | jq -r '.artifacts[] | select(.name=="update-gcw0") | .id')"
+          if [ -z "$ART_ID" ] || [ "$ART_ID" = "null" ]; then
+            echo "Could not find update-gcw0 artifact for OpenDingux run ${RUN_ID}" >&2
+            exit 1
+          fi
+          echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
+          echo "artifact_id=$ART_ID" >> "$GITHUB_OUTPUT"
+
+      - name: Download ODBeta artifact
+        env:
+          GH_TOKEN: ${{ secrets.OPENDINGUX_PAT || github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p select_kernel
+          gh api -H "Accept: application/vnd.github.v3+json" \
+            "/repos/OpenDingux/buildroot/actions/artifacts/${{ steps.odbeta.outputs.artifact_id }}/zip" \
+            > select_kernel/update-gcw0.zip
+          unzip -q -o select_kernel/update-gcw0.zip -d select_kernel/
+          rm select_kernel/update-gcw0.zip
+          OPK_FILE="$(ls select_kernel/gcw0-update-*.opk | head -n1)"
+          ODBETA_DATE="$(basename "$OPK_FILE" | sed -E 's/gcw0-update-(.*)\.opk/\1/')"
+          echo "ODBETA_DATE=$ODBETA_DATE" >> "$GITHUB_ENV"
+          echo "Using ODBeta ${ODBETA_DATE} from OpenDingux run ${{ steps.odbeta.outputs.run_id }}"
+
+      - name: Hydrate stable DOSBox Pure core if missing
+        run: |
+          set -euo pipefail
+          if [ -f assets/dosbox_pure_libretro.so ]; then
+            echo "assets/dosbox_pure_libretro.so already exists."
+            exit 0
+          fi
+
+          echo "Extracting Adam v2.1 DOSBox Pure core as the known-stable pinned core."
+          mkdir -p assets /tmp/adam-v21 /tmp/adam-v21-mnt
+          wget -q -O /tmp/adam-v21/adam_v2.1.img.xz \
+            https://github.com/eduardofilo/RG350_adam_image/releases/download/v2.1/adam_v2.1.img.xz
+          xz -dc /tmp/adam-v21/adam_v2.1.img.xz > /tmp/adam-v21/adam_v2.1.img
+          LOOP="$(sudo losetup --show -Pf /tmp/adam-v21/adam_v2.1.img)"
+          cleanup() {
+            sudo umount /tmp/adam-v21-mnt 2>/dev/null || true
+            sudo losetup -d "$LOOP" 2>/dev/null || true
+            rm -rf /tmp/adam-v21 /tmp/adam-v21-mnt
+          }
+          trap cleanup EXIT
+          sudo mount "${LOOP}p2" /tmp/adam-v21-mnt
+          sudo cp /tmp/adam-v21-mnt/local/home/.retroarch/cores/dosbox_pure_libretro.so \
+            assets/dosbox_pure_libretro.so
+          sudo chown "$(id -u):$(id -g)" assets/dosbox_pure_libretro.so
+          test -s assets/dosbox_pure_libretro.so
+
+      - name: Patch build inputs
+        run: |
+          set -euo pipefail
+          RA_DATE="${{ github.event.inputs.retroarch_date }}"
+          wget --spider -q "https://buildbot.libretro.com/nightly/dingux/mips32-odbeta/${RA_DATE}_RetroArch.7z"
+
+          sed -i "s|^ODBETA_DOWNLOAD_PLAN=.*|ODBETA_DOWNLOAD_PLAN=\"A\"|" build.sh
+          sed -i "s|^ODBETA_VERSION=.*|ODBETA_VERSION=${ODBETA_DATE}|" build.sh
+          sed -i "s|^SIZE_M=.*|SIZE_M=${{ github.event.inputs.image_size_mib }}|" build.sh
+          sed -i "s|^MAKE_PGv1=.*|MAKE_PGv1=false|" build.sh
+          sed -i "s|^MAKE_RG=.*|MAKE_RG=true|" build.sh
+
+          echo "${{ github.event.inputs.adam_version }}" > v
+          echo "$RA_DATE" > retroarch/v
+          sed -i 's/\r$//' v retroarch/v build.sh retroarch/build.sh
+
+      - name: Build image
+        run: sudo -E ./build.sh
+        env:
+          DEBIAN_FRONTEND: noninteractive
+
+      - name: Show output
+        run: ls -la releases/
+
+      - name: Upload image artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: adam_v${{ github.event.inputs.adam_version }}_RG
+          path: releases/adam_v*.img.xz
+          retention-days: 30
+
+      - name: Upload build debug files on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-debug
+          path: |
+            select_kernel/
+            v
+            retroarch/v
+            build.sh
+            retroarch/build.sh
+          retention-days: 7
